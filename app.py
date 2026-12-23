@@ -9,12 +9,13 @@ from fastapi.staticfiles import StaticFiles
 import core
 import posts
 import projects
+import legal
 
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     with closing(core.connect()) as db:
-        for module in (core, posts, projects):
+        for module in (core, posts, projects, legal):
             module.setup(db)
         db.commit()
     yield
@@ -56,7 +57,7 @@ async def protect(request: Request, call_next):
     return response
 
 
-for module in (core, posts, projects):
+for module in (core, posts, projects, legal):
     app.include_router(module.router)
 
 

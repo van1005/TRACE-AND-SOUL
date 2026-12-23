@@ -229,3 +229,11 @@ input::placeholder,textarea::placeholder{color:#70666b}
  .hero h1{margin-block:8px 4px}
  .hero .btn{margin-block:14px 20px}
 }
+.terms-link{color:#514953;text-decoration:underline;text-underline-offset:4px}
+.terms-link:hover{color:#312d34}
+.foot{gap:8px;padding-top:25px}
+.foot .quiet{padding:0}
+.consent{align-items:flex-start;font-weight:400;line-height:1.65}
+.consent input{flex:none;margin-top:5px;width:18px;height:18px}
+.cases section{padding:16px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
+.cases h3{margin:6px 0 12px}

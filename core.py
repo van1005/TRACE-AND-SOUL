@@ -17,6 +17,18 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, StrictInt
 
 router = APIRouter(prefix="/api")
+VERSION = "2026-12-24.1"
+
+
+def is_admin(row):
+    return str(row["id"]) == os.getenv("TRACE_ADMIN_ID", "").strip()
+
+
+def record_acceptance(db, uid, purpose, pid=None):
+    db.execute("INSERT INTO consent_log(member_id,scope,version,accepted,work_id) VALUES (?,?,?,?,?)",
+               (uid,purpose,VERSION,int(time.time()),pid))
+
+
 COOKIE = "trace_session"
 SESSION_SECONDS = 14 * 24 * 60 * 60
 DEFAULT_RATES = [1200, 2500, 4000, 5000, 6500]
@@ -48,6 +60,11 @@ def setup(db: sqlite3.Connection):
             rates TEXT NOT NULL,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
         );
+        CREATE TABLE IF NOT EXISTS consent_log (
+            member_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            scope TEXT NOT NULL, version TEXT NOT NULL, accepted INTEGER NOT NULL, work_id INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS consent_lookup ON consent_log(member_id,scope,version);
         CREATE TABLE IF NOT EXISTS sessions (
             token_hash TEXT PRIMARY KEY,
             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -97,7 +114,7 @@ def require_user(user=Depends(current_user)):
 
 def _profile(row: sqlite3.Row):
     return {
-        "id": row["id"], "email": row["email"], "name": row["name"],
+        "is_admin": is_admin(row), "id": row["id"], "email": row["email"], "name": row["name"],
         "skills": row["skills"], "bio": row["bio"],
         "discoverable": bool(row["discoverable"]), "rates": json.loads(row["rates"]),
     }
@@ -154,6 +171,7 @@ class Credentials(BaseModel):
 
 
 class Register(Credentials):
+    terms: str = ""
     name: str
     skills: str = ""
     bio: str = ""
@@ -185,6 +203,8 @@ def me(user=Depends(current_user)):
 
 @router.post("/register")
 def register(data: Register, request: Request, response: Response, db=Depends(get_db)):
+    if data.terms != VERSION:
+        raise HTTPException(422,"請閱讀最新版規範並勾選同意後註冊。")
     email = data.email.strip().casefold()
     if len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+", email):
         raise HTTPException(422, "請輸入完整的電子信箱。")
@@ -201,6 +221,7 @@ def register(data: Register, request: Request, response: Response, db=Depends(ge
               json.dumps(DEFAULT_RATES))).lastrowid
     except sqlite3.IntegrityError:
         raise HTTPException(409, "此信箱已註冊，請直接登入。") from None
+    record_acceptance(db,uid,"register")
     _start_session(db, request, response, uid)
     return _profile(db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone())
 

@@ -1,4 +1,4 @@
-"""Member-owned artwork posts with public, per-thread pseudonyms."""
+"""Member-owned artwork posts with member-only, per-thread pseudonyms."""
 from __future__ import annotations
 
 import io
@@ -12,9 +12,9 @@ from PIL import Image, ImageOps
 from pydantic import BaseModel, StrictInt
 from starlette.datastructures import UploadFile
 
-from core import current_user, get_db, require_user
+from core import get_db, require_user, record_acceptance, VERSION, is_admin
 
-router = APIRouter(prefix="/api")
+router = APIRouter(prefix="/api", dependencies=[Depends(require_user)])
 Id = Annotated[int, Path(ge=1, le=2**63 - 1)]
 IMAGE_LIMIT = 8 * 1024 * 1024
 PIXEL_LIMIT = 20_000_000
@@ -99,7 +99,7 @@ def _alias():
 
 
 def _find(db, pid, owner=None):
-    post = db.execute("SELECT * FROM posts WHERE id=?", (pid,)).fetchone()
+    post = db.execute("SELECT * FROM posts WHERE id=? AND id NOT IN (SELECT post_id FROM hidden_works)", (pid,)).fetchone()
     if post is None:
         raise HTTPException(404, "找不到這篇投稿。")
     if owner is not None and owner != post["owner_id"]:
@@ -109,7 +109,7 @@ def _find(db, pid, owner=None):
 
 # The only viewer-specific fields are ownership and that viewer's own interactions.
 _SUMMARY = """
-    SELECT p.id, p.title, p.content, p.category, p.tags, p.created_at, p.alias,
+    SELECT (SELECT method FROM work_labels WHERE post_id=p.id) AS method, p.id, p.title, p.content, p.category, p.tags, p.created_at, p.alias,
            p.owner_id=:uid AS mine,
            EXISTS(SELECT 1 FROM post_images WHERE post_id=p.id) AS image,
            (SELECT COUNT(*) FROM post_likes WHERE post_id=p.id) AS likes,
@@ -131,7 +131,9 @@ def _summary(row):
     return post
 
 
-def _detail(db, pid, uid):
+def _detail(db, pid, uid, admin=False):
+    if not admin and db.execute("SELECT 1 FROM hidden_works WHERE post_id=?", (pid,)).fetchone():
+        raise HTTPException(404, "找不到這篇投稿。")
     row = db.execute(_SUMMARY + " WHERE p.id=:pid", {"pid": pid, "uid": uid}).fetchone()
     if row is None:
         raise HTTPException(404, "找不到這篇投稿。")
@@ -153,16 +155,14 @@ def _detail(db, pid, uid):
 def list_posts(q: str = Query("", max_length=200), category: str = Query("", max_length=40),
                mine: bool = False, sort: Literal["new", "popular"] = "new",
                limit: int = Query(60, ge=1, le=100), offset: int = Query(0, ge=0, le=2**63 - 1),
-               db=Depends(get_db), user=Depends(current_user)):
-    if mine and not user:
-        raise HTTPException(401, "請先登入會員。")
+               db=Depends(get_db), user=Depends(require_user)):
     order = "likes DESC, comments DESC, p.id DESC" if sort == "popular" else "p.id DESC"
     rows = db.execute(_SUMMARY + """
-        WHERE (:mine=0 OR p.owner_id=:uid)
+        WHERE p.id NOT IN (SELECT post_id FROM hidden_works) AND (:mine=0 OR p.owner_id=:uid)
           AND (:category='' OR p.category=:category)
           AND instr(lower(p.title || ' ' || p.content || ' ' || p.tags),lower(:q))>0
         ORDER BY """ + order + " LIMIT :limit OFFSET :offset", {
-            "uid": user["id"] if user else 0, "mine": int(mine),
+            "uid": user["id"], "mine": int(mine),
             "category": category.strip(), "q": q.strip().lstrip("#"),
             "limit": limit, "offset": offset,
         })
@@ -170,12 +170,14 @@ def list_posts(q: str = Query("", max_length=200), category: str = Query("", max
 
 
 @router.get("/posts/{pid}")
-def get_post(pid: Id, db=Depends(get_db), user=Depends(current_user)):
-    return _detail(db, pid, user["id"] if user else 0)
+def get_post(pid: Id, db=Depends(get_db), user=Depends(require_user)):
+    return _detail(db, pid, user["id"], is_admin(user))
 
 
 @router.get("/posts/{pid}/image")
-def get_image(pid: Id, db=Depends(get_db)):
+def get_image(pid: Id, db=Depends(get_db), user=Depends(require_user)):
+    if not is_admin(user):
+        _find(db,pid)
     row = db.execute("SELECT data FROM post_images WHERE post_id=?", (pid,)).fetchone()
     if row is None:
         raise HTTPException(404, "找不到這張圖片。")
@@ -185,17 +187,22 @@ def get_image(pid: Id, db=Depends(get_db)):
 
 async def _post_form(request: Request):
     # Keep absent PATCH fields distinct from fields intentionally cleared by the user.
-    async with request.form(max_files=1, max_fields=8, max_part_size=65536) as form:
+    async with request.form(max_files=1, max_fields=10, max_part_size=65536) as form:
         yield form
 
 
 def _save(db, uid, form, pid=None):
     old = _find(db, pid, uid) if pid is not None else None
     for key, value in form.multi_items():
-        if key not in {"title", "content", "category", "tags", "image", "remove_image"}:
+        if key not in {"title", "content", "category", "tags", "image", "remove_image", "rights", "method"}:
             raise HTTPException(422, "投稿包含無法辨識的欄位。")
         if key != "image" and not isinstance(value, str):
             raise HTTPException(422, "請檢查投稿欄位格式。")
+    method = form.get("method")
+    if method not in ("手繪","數位繪圖","攝影","AI 輔助創作","AI 生成作品","混合媒材","其他"):
+        raise HTTPException(422,"請標示創作方式。")
+    if form.get("rights") != VERSION:
+        raise HTTPException(422,"請確認作品權利及展示授權。")
     title = form.get("title", old["title"] if old else "").strip()
     content = form.get("content", old["content"] if old else "").strip()
     category = form.get("category", old["category"] if old else "").strip()
@@ -228,6 +235,9 @@ def _save(db, uid, form, pid=None):
         db.execute("INSERT OR REPLACE INTO post_images(post_id,data) VALUES(?,?)", (pid, image))
     elif remove:
         db.execute("DELETE FROM post_images WHERE post_id=?", (pid,))
+    db.execute("""INSERT INTO work_labels(post_id,method) VALUES (?,?)
+                  ON CONFLICT(post_id) DO UPDATE SET method=excluded.method""",(pid,method))
+    record_acceptance(db,uid,"work",pid)
     return _detail(db, pid, uid)
 
 
