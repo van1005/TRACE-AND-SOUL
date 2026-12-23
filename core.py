@@ -22,7 +22,10 @@ SESSION_SECONDS = 14 * 24 * 60 * 60
 DEFAULT_RATES = [1200, 2500, 4000, 5000, 6500]
 
 
-def connect() -> sqlite3.Connection:
+def connect():
+    if "TRACE_DATABASE_URL" in os.environ or os.getenv("RENDER") == "true":
+        from trace_pg import Database
+        return Database()
     data = Path(os.getenv("TRACE_DATA") or Path(__file__).resolve().parent / "data")
     data.mkdir(mode=0o700, parents=True, exist_ok=True)
     db = sqlite3.connect(data / "trace.sqlite3", timeout=15, check_same_thread=False)
