@@ -237,3 +237,45 @@ input::placeholder,textarea::placeholder{color:#70666b}
 .consent input{flex:none;margin-top:5px;width:18px;height:18px}
 .cases section{padding:16px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
 .cases h3{margin:6px 0 12px}
+/* 修正註冊文字對齊 */
+.hero + .row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+}
+
+.hero + .row > .sub {
+    margin: 0;
+    font-size: 1rem;
+    line-height: 1.5;
+}
+
+.hero + .row > .textbtn {
+    margin: 0;
+    line-height: 1.5;
+}
+
+/* 修正首頁主視覺置中 */
+@media (min-width: 921px) {
+    .hero {
+        grid-template-rows: 1fr repeat(4, auto) 1fr;
+    }
+
+    .hero::after {
+        grid-row: 1 / -1;
+    }
+
+    .hero .kicker {
+        grid-row: 2;
+    }
+
+    .hero.hero > * {
+        margin-inline: clamp(18px, 2.4vw, 48px);
+    }
+
+    .hero p {
+        text-wrap: balance;
+        line-height: 1.8;
+    }
+}
