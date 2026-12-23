@@ -27,13 +27,13 @@ class CommunityTests(unittest.TestCase):
 
         self.guest, self.author, self.reader = client(), client(), client()
         self.login = {"email": "ink@example.org", "password": "TestGallery!2026"}
-        self.account = {**self.login, "name": "林試作者", "skills": "鉛筆素描"}
+        self.account = {**self.login, "terms":"2026-12-24.1", "name": "林試作者", "skills": "鉛筆素描"}
         self.register = self.author.post("/api/register", json=self.account)
         self.author_id = self.ok(self.register)["id"]
         self.ok(self.reader.post("/api/register", json={
-            **self.login, "email": "reader@example.org", "name": "張試讀者",
+            **self.login, "terms":"2026-12-24.1", "email": "reader@example.org", "name": "張試讀者",
         }))
-        self.post = {"title": "遠方的燈塔", "category": "插畫", "content": "夜航",
+        self.post = {"rights":"2026-12-24.1","method":"攝影", "title": "遠方的燈塔", "category": "插畫", "content": "夜航",
                      "tags": "#航海，燈光、航海, 港口"}
 
     def ok(self, response):
@@ -102,7 +102,7 @@ class CommunityTests(unittest.TestCase):
         files = {"image": ("private-name.jpg", buf.getvalue(), "image/jpeg")}
         post = self.ok(self.author.post("/api/posts", data=self.post | {"content": ""}, files=files))
         url = f'/api/posts/{post["id"]}'
-        image = self.guest.get(post["image"])
+        image = self.reader.get(post["image"])
         self.assertEqual(image.headers["content-type"], "image/webp")
         self.assertNotIn(b"Private Artist Metadata", image.content)
         self.assertNotIn("private-name.jpg", str(post) + str(image.headers))
@@ -112,9 +112,27 @@ class CommunityTests(unittest.TestCase):
         self.assertEqual(self.reader.patch(url, data={"remove_image": "1"}).status_code, 403)
         self.assertEqual(self.author.patch(url, data={"remove_image": "1"}).status_code, 422)
         self.assertEqual(self.reader.get(post["image"]).content, image.content)
-        edited = self.ok(self.author.patch(url, data={"content": "補充說明", "remove_image": "1"}))
+        edited = self.ok(self.author.patch(url, data={"method":"攝影","rights":"2026-12-24.1","content": "補充說明", "remove_image": "1"}))
         self.assertIsNone(edited["image"])
-        self.assertEqual(self.guest.get(post["image"]).status_code, 404)
+        self.assertEqual(self.reader.get(post["image"]).status_code, 404)
+
+    def test_members_only_and_revoked_session(self):
+        buf = io.BytesIO()
+        Image.new("RGB", (16, 16), "white").save(buf, "PNG")
+        post = self.ok(self.author.post("/api/posts", data=self.post,
+                       files={"image": ("sample.png", buf.getvalue(), "image/png")}))
+        paths = ["/api/posts", "/api/posts?q=abc", "/api/posts?sort=popular",
+                 f"/api/posts/{post['id']}", post["image"]]
+        for path in paths:
+            self.assertEqual(self.guest.get(path).status_code, 401)
+            response = self.reader.get(path)
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("no-store", response.headers["cache-control"])
+        self.guest.cookies.update(self.reader.cookies)
+        self.ok(self.reader.post("/api/logout"))
+        for path in paths:
+            self.assertEqual(self.guest.get(path).status_code, 401)
+            self.assertEqual(self.reader.get(path).status_code, 401)
 
     def test_invalid_upload_and_oversized_tags_leave_no_posts(self):
         invalid = {"image": ("draft.jpg", b"no image data", "image/jpeg")}
@@ -123,7 +141,7 @@ class CommunityTests(unittest.TestCase):
         self.assertEqual(self.author.post("/api/posts", data=self.post, files=large).status_code, 413)
         for bad in ({"title": " "}, {"tags": "字" * 25}, {"content": ""}):
             self.assertEqual(self.author.post("/api/posts", data=self.post | bad).status_code, 422)
-        self.assertEqual(self.ok(self.guest.get("/api/posts")), [])
+        self.assertEqual(self.ok(self.reader.get("/api/posts")), [])
 
     def test_anonymous_comments_votes_search_and_ownership(self):
         post = self.ok(self.author.post("/api/posts", data=self.post))
@@ -148,7 +166,7 @@ class CommunityTests(unittest.TestCase):
             self.assertEqual((score["ratings"], score["rating"]), (1, rating))
         for writer, text in ((self.reader, "好看"), (self.author, "謝謝"), (self.reader, "期待續作")):
             self.ok(writer.post(url + "/comments", json={"content": text}))
-        public = self.ok(self.guest.get(url))
+        public = self.ok(self.author.get(url))
         self.assertEqual(public["my_rating"], 0)
         for private in ("owner_id", "user_id", "林試作者", "張試讀者", "@example.org"):
             self.assertNotIn(private, str(public))
@@ -162,8 +180,48 @@ class CommunityTests(unittest.TestCase):
         self.assertEqual(self.ok(self.reader.delete(comment))["comments"], 2)
         self.ok(self.author.delete(url))
         self.assertEqual(self.reader.get(url).status_code, 404)
-        self.assertEqual(self.ok(self.guest.get("/api/posts")), [])
+        self.assertEqual(self.ok(self.reader.get("/api/posts")), [])
 
 
-if __name__ == "__main__":
-    unittest.main()
+
+    def test_rules(self):
+        self.assertEqual(self.guest.get("/legal").status_code,200)
+        self.assertEqual(self.guest.post("/api/register",json=self.account | {"terms":""}).status_code,422)
+        for field in ("rights","method"):
+            self.assertEqual(self.author.post("/api/posts",data=self.post | {field:""}).status_code,422)
+        row=self.ok(self.author.post("/api/posts",data=self.post))
+        self.assertEqual(row["method"],"攝影")
+        from core import connect
+        with closing(connect()) as db:
+            scopes={r["scope"] for r in db.execute("SELECT scope FROM consent_log WHERE member_id=?",(self.author_id,))}
+            self.assertEqual(scopes,{"register","work"})
+            db.execute("DELETE FROM work_labels")
+            db.commit()
+        self.assertIsNone(self.ok(self.reader.get("/api/posts"))[0]["method"])
+
+    def test_reports(self):
+        buf=io.BytesIO()
+        Image.new("RGB",(8,8),"red").save(buf,"PNG")
+        p=self.ok(self.author.post("/api/posts",data=self.post,files={"image":("a.png",buf.getvalue(),"image/png")}))
+        detail=f"/api/posts/{p['id']}"
+        self.assertEqual(self.guest.get("/api/review").status_code,401)
+        self.assertEqual(self.author.get("/api/review").status_code,403)
+        case=self.ok(self.reader.post("/api/tickets",json={"kind":"著作權侵害","body":"說明這件事的經過","post_id":p["id"]}))
+        self.assertFalse(self.ok(self.author.get("/api/tickets"))["sent"])
+        path="/api/review/"+case["ticket"]
+        action={"action":"下架","note":"權利待確認"}
+        self.assertEqual(self.reader.post(path,json=action).status_code,403)
+        admin=self.ok(self.guest.post("/api/register",json=self.account|{"email":"mod@example.org"}))
+        with patch.dict(os.environ,TRACE_ADMIN_ID=str(admin["id"])):
+            self.assertEqual(self.ok(self.guest.get("/api/review"))[0]["post_id"],p["id"])
+            self.ok(self.guest.post(path,json=action))
+            self.assertFalse(self.ok(self.reader.get("/api/posts")))
+            for url in [p["image"],detail]:
+                self.assertEqual(self.reader.get(url).status_code,404)
+                self.assertEqual(self.guest.get(url).status_code,200)
+            self.assertEqual(self.author.patch(detail,data=self.post).status_code,404)
+            self.assertEqual(self.ok(self.author.get("/api/tickets"))["hidden"][0]["post_id"],p["id"])
+            a=self.ok(self.author.post("/api/tickets",json={"post_id":p["id"],"kind":"下架申訴","body":"已取得創作授權"}))
+            self.ok(self.guest.post("/api/review/"+a["ticket"],json={"action":"恢復","note":"核對授權完成"}))
+            self.assertEqual(self.reader.get(p["image"]).status_code,200)
+            self.assertEqual(self.ok(self.reader.get(detail))["title"],self.post["title"])

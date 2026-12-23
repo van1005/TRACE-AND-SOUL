@@ -41,7 +41,7 @@ class ProjectTests(unittest.TestCase):
 
     def register(self, client, name, alias, skills, public=True):
         return self.ok(client.post("/api/register", json={
-            "name": name, "email": f"{alias}@example.org", "password": "Demo!Test2026",
+            "terms":"2026-12-24.1","name": name, "email": f"{alias}@example.org", "password": "Demo!Test2026",
             "skills": skills, "discoverable": public,
         }))["id"]
 
