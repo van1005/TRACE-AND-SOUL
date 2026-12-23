@@ -97,6 +97,22 @@ function modal(title,html,width=''){
 }
 dlg.addEventListener('cancel',()=>{chatId=null});
 const auth=fn=>user?fn():login(false,fn);
+const showPass = '<label class="check" style="display:flex;flex-direction:row;gap:7px;font-weight:400"><input type="checkbox" data-reveal>顯示密碼</label>';
+function recovery(email, sent=false){
+ const address=inp('email','註冊信箱',email,'type="email" autocomplete="email" maxlength="254" required');
+ const pw='type="password" autocomplete="new-password" minlength="8" maxlength="128" required';
+ modal(sent?'重設密碼':'忘記密碼',`<form id="${sent?'reset-password':'forgot-password'}" class="stack">
+ ${sent?`<p class="fine">若信箱已註冊，請查收最新的 10 位數驗證碼，10 分鐘內有效。也請檢查垃圾郵件。</p>
+ ${address}
+ ${inp('code','驗證碼','','type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{10}" maxlength="10" required')}
+ ${inp('password','新密碼','','placeholder="至少 8 個字元" '+pw)}
+ ${inp('confirm','再次輸入新密碼','',pw)}
+ ${showPass}${submit('更新密碼')}
+ ${btn('forgot','沒收到？60 秒後可重新申請','','textbtn')}`:
+ `<p class="fine">請填寫註冊時使用的信箱。我們會透過 Brevo 寄送一次性驗證碼。重設後，所有裝置都需重新登入。</p>
+ ${address}${submit('寄送驗證碼')}${btn('enter-code','已經有驗證碼','','textbtn')}`}
+ ${btn('login','返回登入','','textbtn')}</form>`,'small');
+}
 function login(reg=false,fn=null){
  if(cloud){window.open(root.dataset.login,'_top');return}
  afterLogin=fn;
@@ -104,6 +120,7 @@ function login(reg=false,fn=null){
  ${reg?inp('name','公開暱稱','','required maxlength="40" placeholder="合作與接案時顯示，匿名投稿時隱藏"'):''}
  ${inp('email','電子信箱','','required maxlength="254" type="email" autocomplete="email"')}
  ${inp('password','密碼','',`type="password" required minlength="8" maxlength="128" autocomplete="${reg?'new-password':'current-password'}" placeholder="至少 8 個字元"`)}
+ <div class="row spread">${showPass}${reg?'':btn('forgot','忘記密碼？','','textbtn')}</div>
  ${reg?'<p class="fine">預設不加入創作者名錄。你可以在個人設定中公開專長，接收合作邀請。</p>':''}
  ${reg?`<div class="fine">註冊前請閱讀 ${rules('terms','服務條款')}、${rules('rules','社群規範')} 和 ${rules('privacy','隱私權政策')}。信箱用於帳號及聯繫，資料由美國與愛爾蘭的服務處理。</div><label class="check consent"><input required type="checkbox" name="terms" value="${rulesVersion}"><span>我同意服務條款及社群規範，並已閱讀隱私權政策。</span></label>`:''}
  ${submit(reg?'註冊並登入':'登入')}${btn('toggle-auth',reg?'已有帳號？登入':'第一次來？建立帳號','','textbtn')}</form>`,'small');
@@ -398,6 +415,7 @@ async function click(key){
   case 'refresh':return render();
   case 'login':return login(false,dlg.open?()=>render():null);
   case 'register':return login(true);
+  case 'forgot':case 'enter-code':return recovery($('[name=email]',dlg)?.value||'',action==='enter-code');
   case 'toggle-auth':return login(!!$('#login'),afterLogin);
   case 'logout':
    if(cloud){window.open(root.dataset.logout,'_top');return}
@@ -444,6 +462,17 @@ async function click(key){
 async function save(form){
  const fd=new FormData(form),data=Object.fromEntries(fd),id=form.dataset.id;
  switch(form.id){
+  case 'forgot-password':
+   await api(form.id,'POST',data);
+   if(form.isConnected&&dlg.open)recovery(data.email,true);
+   return;
+  case 'reset-password':
+   if(data.password!==data.confirm)throw Error('兩次輸入的密碼不一致。');
+   delete data.confirm;
+   await api(form.id,'POST',data);
+   login(false);$('[name=email]',dlg).value=data.email;
+   $('#login').insertAdjacentHTML('afterbegin','<p role="status">密碼已更新，請用新密碼登入。</p>');
+   return;
   case 'ticket':
    if(id)data.post_id=Number(id);
    await api('tickets','POST',data);await cases(false);toast('已送出，請在我的申請查看進度。');break;
@@ -506,6 +535,10 @@ root.addEventListener('click',async e=>{
 });
 root.addEventListener('change',e=>{
  const t=e.target;
+ if(t.matches('[data-reveal]')){
+   for(const el of $$('input[name=password],input[name=confirm]',t.form))el.type=t.checked?'text':'password';
+   return;
+ }
  if(t.id==='sort'){f.sort=t.value;f.offset=0;render(true)}
  if(t.type==='file'&&t.files[0]){
    if(photoUrl)URL.revokeObjectURL(photoUrl);
