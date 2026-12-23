@@ -35,6 +35,9 @@ const options=(items,v)=>items.map(x=>{let [k,t]=Array.isArray(x)?x:[x,x];return
 const select=(name,label,items,v='')=>`<label>${label}<select name="${name}">${options(items,v)}</select></label>`;
 const submit=(label,ic='',cls='btn primary')=>`<button class="${cls}" type="submit">${ic?icon(ic):''}${label}</button>`;
 const num='type="number" min="0" max="100000000" step="1"';
+const rulesVersion='2026-12-24.1';
+const rules=(section='',label='法律與使用規範')=>`<a class="terms-link" target="_blank" rel="noopener" href="/legal#${section}">${label}</a>`;
+const dealNote=`<p class="fine">請先約定報酬、修改次數、交期與商用權利。本站不代收款或保證履約。 ${rules('deal','委託交易須知')}</p>`;
 const routes={wall:'匿名投稿',collab:'聯名合作',quote:'委託估價',commission:'找委託',mine:'我的創作',inbox:'訊息匣',profile:'個人設定'};
 const cats=['插畫','油畫','攝影','平面設計','3D／動態','手作','其他'];
 const works=['頭像／大頭貼','半身角色立繪','全身角色立繪','場景／氛圍插畫','書籍／專輯封面'];
@@ -48,13 +51,24 @@ const dlg=$('dialog'),main=$('main'),header=$('header');
 let timer;
 function toast(s){clearTimeout(timer);$('#toast').textContent=s;$('#toast').classList.add('show');timer=setTimeout(()=>$('#toast').classList.remove('show'),3200)}
 function error(e){let msg=e.message||'操作失敗，請稍後再試。';if(dlg.open){$('.err',dlg).textContent=msg;$('.err',dlg).scrollIntoView({block:'nearest'})}else toast(msg)}
+let sessionVersion=0;
+const sessions=typeof BroadcastChannel==='function'?new BroadcastChannel('trace-account'):null;
+function clearAccount(){
+ sessionVersion++;seq++;user=null;todos=[];afterLogin=null;inviteProject='';f=fresh();
+ close();dlg.replaceChildren();main.replaceChildren();chromeUI();
+}
+sessions?.addEventListener('message',()=>{clearAccount();location.reload()});
+window.addEventListener('pagehide',()=>{if(user)clearAccount()});
+window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()});
 async function api(path,method='GET',body){
+ const version=sessionVersion;
  const opts={method,headers:{'X-Requested-With':'TraceSoul'},cache:'no-store'};
  if(body instanceof FormData)opts.body=body;
  else if(method!=='GET'){opts.headers['Content-Type']='application/json';opts.body=JSON.stringify(body||{})}
  let res;try{res=await fetch('/api/'+path,opts)}catch{throw Error('連線中斷，請檢查網路或確認主程式仍在執行。')}
  const data=await res.json().catch(()=>null);
- if(!res.ok){if(res.status===401&&user){user=null;chromeUI()}throw Error(typeof data?.detail==='string'?data.detail:'無法完成操作，請重新整理。')}
+ if(version!==sessionVersion)throw Error('帳號狀態已變更，請重新操作。');
+ if(!res.ok){if(res.status===401&&user){clearAccount();render()}throw Error(typeof data?.detail==='string'?data.detail:'無法完成操作，請重新整理。')}
  if(res.status===200&&data===null&&path!=='me')throw Error('登入可能已過期，請重新整理頁面。');
  return data;
 }
@@ -65,7 +79,7 @@ function chromeUI(){
  $('aside').innerHTML=`<a href="#wall" class="brand"><img src="/static/mark.svg" alt=""><div>TRACE <i>&amp;</i> SOUL<small>痕跡與靈魂</small></div></a>
  <nav><h3>探索</h3>${['wall','collab','quote','commission'].map(nav).join('')}
  <hr><h3>個人空間</h3>${['mine','inbox','profile'].map(nav).join('')}</nav>
- <div class="foot">${user?btn('logout','登出','signout','quiet'):''}<small>© TRACE & SOUL</small></div>`;
+ <div class="foot">${rules()}${user?btn('tickets','我的申請與申訴','','quiet'):''}${user?.is_admin?btn('review','管理員審核','','quiet'):''}${user?btn('logout','登出','signout','quiet'):''}<small>© TRACE & SOUL</small></div>`;
  header.innerHTML=`${ib('nav','menu','開啟選單','icon mobile')}
  <div class="crumb">${icon(route,19)} ${routes[route]}</div>
  <div class="h-actions">${user?`${ib('inbox','bell','查看訊息','icon inboxicon')}<button type="button" data-a="profile" class="person"><b class="avatar">${esc(Array.from(user.name)[0])}</b><span>${esc(user.name)}</span></button>`:cloud?btn('login','登入','profile','btn outline'):btn('login','登入','','quiet')+btn('register','註冊','','btn outline')}</div>`;
@@ -91,11 +105,45 @@ function login(reg=false,fn=null){
  ${inp('email','電子信箱','','required maxlength="254" type="email" autocomplete="email"')}
  ${inp('password','密碼','',`type="password" required minlength="8" maxlength="128" autocomplete="${reg?'new-password':'current-password'}" placeholder="至少 8 個字元"`)}
  ${reg?'<p class="fine">預設不加入創作者名錄。你可以在個人設定中公開專長，接收合作邀請。</p>':''}
+ ${reg?`<div class="fine">註冊前請閱讀 ${rules('terms','服務條款')}、${rules('rules','社群規範')} 和 ${rules('privacy','隱私權政策')}。信箱用於帳號及聯繫，資料由美國與愛爾蘭的服務處理。</div><label class="check consent"><input required type="checkbox" name="terms" value="${rulesVersion}"><span>我同意服務條款及社群規範，並已閱讀隱私權政策。</span></label>`:''}
  ${submit(reg?'註冊並登入':'登入')}${btn('toggle-auth',reg?'已有帳號？登入':'第一次來？建立帳號','','textbtn')}</form>`,'small');
+}
+function ticketForm(id='',appeal=false){
+ const kinds=appeal?['下架申訴']:id?['著作權侵害','冒用身分','騷擾或不當內容','疑似詐騙','其他違規']:['個資權利申請','刪除帳號申請','其他問題'];
+ modal(appeal?'下架申訴':id?'檢舉作品':'提出申請',`<form id="ticket" class="stack" data-id="${id}">
+ <p>${id?'作品 #'+esc(id)+'　':'申請由管理員人工處理，送出後不會立即刪除帳號。'}${rules(id?'report':'privacy',id?'正式侵權通知與回復方式':'個資權利')}</p>
+ ${select('kind','事項',kinds)}
+ ${area('body','說明與相關線索','','required minlength="5" maxlength="1500" placeholder="請提供事件經過、作品來源或申請事項，勿附密碼、身分證號等敏感資料。"')}
+ <p class="fine">內容供管理員審核，會記錄你的會員編號。站內檢舉不取代正式法律通知。</p>
+ ${submit('送出申請')}</form>`);
+}
+async function cases(admin){
+ const data=await api(admin?'review':'tickets');
+ const rows=admin?data:data.sent;
+ const hidden=admin?'':data.hidden.map(p=>`<section><h3>已下架 · ${esc(p.title)}</h3><p class="prose">${esc(p.reply)}</p>${btn('appeal:'+p.post_id,'提出申訴')}</section>`).join('');
+ modal(admin?'管理員審核':'我的申請與申訴',`<div class="stack cases">
+ ${admin?'<p class="fine">檢舉說明僅供審核。正式通知、轉送和個資請求需另行依法處理。</p>':btn('request','個資、刪除帳號及其他申請','','btn primary')}
+ ${hidden}${!rows.length&&!hidden?'<p>目前沒有案件。</p>':''}
+ ${rows.map(t=>`<section><small>${esc(new Date(t.created*1000).toLocaleDateString('zh-TW'))} · ${esc(t.ticket)}</small>
+ <h3>${esc(t.kind)} · ${esc(t.state)}</h3>
+ ${t.post_id?'<div>作品 #'+t.post_id+'</div>':''}
+ ${admin?`<small>申請人 #${t.sender} ${t.author?'· 投稿者 #'+t.author:''}</small><p class="prose">${esc(t.body)}</p>`:''}
+ ${t.reply?`<p class="prose">處理回覆　${esc(t.reply)}</p>`:''}
+ ${admin?`<div class="row">${t.title?btn('post:'+t.post_id,'查看作品'):''}
+ ${btn('handle:'+t.ticket+':'+(t.title?(t.hidden?'hidden':'visible'):'none'),'審核回覆','','btn primary')}</div>`:''}</section>`).join('')}
+ ${rules('report','檢舉及回復說明')}</div>`,'wide');
+}
+function handleCase(id,mode){
+ const choices=mode==='none'?['處理中','結案']:mode==='hidden'?['處理中','恢復','結案']:['處理中','下架','結案'];
+ modal('審核回覆',`<form id="decision" data-id="${id}" class="stack">
+ ${select('action','處理方式',choices)}
+ ${area('note','理由或回覆','','required maxlength="600"')}
+ <p class="fine">回覆供申請人查看，下架理由也會顯示給作者。請勿透露檢舉人資料。結案只更新紀錄，不能代替資料刪除或寄送法定通知。</p>
+ ${submit('確認送出')}</form>`);
 }
 function requirePage(){return `<div class="empty">${icon('lock',42)}<h2>登入後查看${routes[route]}</h2>${btn('login','登入會員','profile','btn primary')}</div>`}
 function profile(){
- return `<h1>個人設定</h1><form id="profile" class="stack form-panel"><div class="row"><b class="avatar big">${esc(Array.from(user.name)[0])}</b><div><strong>${esc(user.email)}</strong><p class="fine">${cloud?'使用 ChatGPT 帳號登入':'僅本人可查看信箱'}</p></div></div>
+ return `<h1>個人設定</h1><div class="row">會員編號 #${user.id} ${btn('tickets','個資與刪除帳號申請','','textbtn')}</div><form id="profile" class="stack form-panel"><div class="row"><b class="avatar big">${esc(Array.from(user.name)[0])}</b><div><strong>${esc(user.email)}</strong><p class="fine">${cloud?'使用 ChatGPT 帳號登入':'僅本人可查看信箱'}</p></div></div>
  ${inp('name','公開暱稱',user.name,'required maxlength="40"')}${inp('skills','創作專長',user.skills,'maxlength="200" placeholder="如水彩、繪本、書籍裝幀"')}
  ${area('bio','關於我',user.bio,'maxlength="600"')}
  <label class="check"><input name="discoverable" type="checkbox" ${user.discoverable?'checked':''}>加入創作者名錄，接收合作邀請</label>
@@ -122,13 +170,13 @@ const pager=length=>`<div class="pager">${f.offset?btn('prev','上一頁'):''}${
 function postCard(p){
  return `<article class="art"><button class="art-link" data-a="post:${p.id}">
  ${p.image?`<img loading="lazy" src="${esc(p.image)}" alt="${esc(p.title)}">`:`<div class="paper">${esc(p.content)}</div>`}
- <div><small>${esc(p.category)}　·　${when(p.created_at)}</small><h3>${esc(p.title)}</h3><div class="tags">${p.tags.map(t=>`<span>#${esc(t)}</span>`).join('')}</div></div></button>
+ <div><small>${esc(p.category)} · ${esc(p.method||'未標示')} · ${when(p.created_at)}</small><h3>${esc(p.title)}</h3><div class="tags">${p.tags.map(t=>`<span>#${esc(t)}</span>`).join('')}</div></div></button>
  <div class="row fine">${btn('like:'+p.id,p.likes,'heart',`quiet ${p.liked?'liked':''}`,`aria-label="按讚 ${p.likes}" aria-pressed="${p.liked}"`)}${btn('post:'+p.id,p.comments,'inbox','quiet','aria-label="查看留言"')}<span class="row">${icon('star',17)}${p.ratings?p.rating:'—'}</span></div></article>`;
 }
 async function gallery(mine=false){
  const {category,sort,q,offset}=f;
  const rows=await api('posts?'+query({q,category,sort,offset,mine}));
- return (mine?'':hero('匿名作品牆','放下署名，分享作品與創作中的疑問。','匿名投稿','newpost','Open Gallery'))+
+ return (mine?'':hero('匿名作品牆','放下署名，分享作品與創作中的疑問。','匿名投稿','newpost','Member Gallery'))+
  `<div class="bar"><h2>${mine?'我的投稿':'探索作品'}</h2><div class="tools">${search('搜尋作品或標籤')}
  <div class="sort">${icon('sort',17)}<select aria-label="作品排序" id="sort">${options([['new','最新發布'],['popular','熱門作品']],sort)}</select></div><div class="views">${ib('grid','grid','格狀檢視','icon '+(view==='grid'?'selected':''))}${ib('list','list','清單檢視','icon '+(view==='list'?'selected':''))}</div></div></div>
  ${tabs([['','全部'],...cats.map(x=>[x,x])],category,'category','categories')}
@@ -137,12 +185,15 @@ async function gallery(mine=false){
 }
 function editPost(p={}){
  modal(p.id?'編輯作品':'匿名投稿',`<form id="postform" data-id="${p.id||''}" class="stack">
- <div class="note">${icon('lock',18)}<span>每篇都有獨立的匿名代號。請留意畫面中的簽名與個人資訊。</span></div>
+ <div class="note">${icon('lock',18)}<span>作品僅限登入會員查看，每篇都有獨立的匿名代號。請留意畫面中的簽名與個人資訊。</span></div>
  <label class="upload"><input type="file" accept="image/png,image/webp,image/jpeg" name="image"><img alt="作品預覽" ${p.image?`src="${esc(p.image)}"`:'hidden'}><span>${icon('upload')} ${p.image?'更換圖片':'選擇作品圖片'}<small>JPG、PNG 或 WebP，最多 8 MB</small></span></label>
  ${p.image?'<label class="check"><input type="checkbox" name="remove_image">移除原始圖片</label>':''}
+ <label>創作方式<select required name="method">${options([['','請選擇創作方式'],'手繪','數位繪圖','攝影','AI 輔助創作','AI 生成作品','混合媒材','其他'],p.method||'')}</select></label>
  <div class="cols">${inp('title','作品標題',p.title,'required maxlength="100"')}${select('category','作品分類',cats,p.category)}</div>
  ${area('content','作品說明',p.content,'maxlength="3000" placeholder="分享創作理念，或說說你想聽哪方面的建議。圖片與說明至少填寫一項。"')}
  ${inp('tags','標籤',p.tags?.join('，'),'placeholder="如 光影、海岸、構圖，最多 8 個"')}
+ <div class="fine">${rules('rights','作品權利與展示授權')}　投稿不移轉著作權。</div>
+ <label class="check consent"><input type="checkbox" required name="rights" value="${rulesVersion}"><span>我有權投稿並授權平台在展示期間，為會員瀏覽而儲存、轉檔及公開傳輸本作品。</span></label>
  ${submit(p.id?'儲存變更':'匿名發布')}</form>`);
 }
 async function preparePhoto(fd){
@@ -167,7 +218,8 @@ async function post(id,scroll=false){
  modal(p.title,`<div class="row spread"><span class="fine">${esc(p.alias)}　·　${when(p.created_at)}</span>
  ${p.mine?`<div class="row">${btn('editpost:'+id,'編輯','write','quiet')}${btn('deletepost:'+id,'刪除','','danger')}</div>`:''}</div>
  ${p.image?`<a href="${esc(p.image)}" target="_blank" rel="noopener"><img class="full-art" alt="${esc(p.title)}" src="${esc(p.image)}"></a>`:''}
- <p class="prose">${esc(p.content)}</p><div class="tags"><strong>${esc(p.category)}</strong>${p.tags.map(t=>`<span>#${esc(t)}</span>`).join('')}</div>
+ <div class="row spread"><small>作品 #${p.id}　·　${esc(p.method||'未標示')}</small>${p.mine?'':btn('report:'+p.id,'檢舉作品','','textbtn')}</div>
+ <p class="prose">${esc(p.content)}</p><p class="fine">會員限定瀏覽。未經授權請勿轉載。 ${rules('rights','著作權說明')}</p><div class="tags"><strong>${esc(p.category)}</strong>${p.tags.map(t=>`<span>#${esc(t)}</span>`).join('')}</div>
  <div class="row spread actions">${btn('react:'+id,p.likes+' 個讚','heart','btn '+(p.liked?'liked':''))}
  <span class="row fine">${p.ratings?p.rating+'／5（'+p.ratings+' 人）':'尚無評分'} ${p.mine?'':`<span class="stars">${[1,2,3,4,5].map(n=>ib(`star:${id}:${n}`,'star',`評 ${n} 星`,n<=p.my_rating?'on':'')).join('')}</span>`}</span></div>
  <hr><h3>匿名討論 · ${p.comments}</h3>${p.discussion.map(c=>`<div class="comment"><div class="row spread"><small>${esc(c.alias)}${c.is_author?' · 作者':''}　${when(c.created_at)}</small>${c.mine?btn(`delcomment:${id}:${c.id}`,'刪除','','danger'):''}</div><div class="prose">${esc(c.content)}</div></div>`).join('')}
@@ -178,7 +230,7 @@ async function post(id,scroll=false){
 const sizeLabels=['社群尺寸（約 1500 px）','A4 印刷（300 dpi）','A3 以上海報'],complexLabels=['簡約','標準','精緻','高度複雜'],useLabels=['非商用','輕商用','全商用'];
 const extras=[['額外表情差分',500],['精緻背景',1800],['增加一位角色',1500],['交付 PSD 原始檔',1000]];
 function estimator(){
- return `<h1>委託估價</h1><p class="sub">選擇作品規格，即時試算委託預算。正式報價與授權範圍由雙方約定。</p>
+ return `<h1>委託估價</h1><p class="sub">選擇作品規格，即時試算委託預算。正式報價與授權範圍由雙方約定。</p>${dealNote}
  <div class="calculator"><form class="stack form-panel" id="estimate">
  ${select('type','作品類型',works.map((w,i)=>[i,w]))}
  ${select('size','尺寸與解析度',sizeLabels.map((s,i)=>[i,s+' ×'+[1,1.25,1.5][i]]))}
@@ -232,7 +284,7 @@ async function listings(kind,mine=false){
 }
 function projectForm(p={},invitee=''){
  const co=p.kind==='collab';
- modal((p.id?'編輯':'發布')+titleFor(p.kind),`<form id="projectform" class="stack" data-kind="${p.kind}" data-id="${p.id||''}" data-invitee="${invitee}">
+ modal((p.id?'編輯':'發布')+titleFor(p.kind),`<form id="projectform" class="stack" data-kind="${p.kind}" data-id="${p.id||''}" data-invitee="${invitee}">${dealNote}
  ${inp('title','標題',p.title,`required maxlength="80" placeholder="${co?'例如　獨立刊物插畫聯名':'例如　水彩風格專輯封面'}"`)}
  ${inp('style',co?'徵求專長':'風格與類型',p.style,'required maxlength="120"')}
  ${area('description',co?'企劃內容':'委託內容',p.description,'maxlength="3000" required')}
@@ -272,7 +324,7 @@ async function invite(uid,pid=''){
 }
 async function applyTo(id){
  const p=await api('projects/'+id);
- modal(p.kind==='collab'?'申請合作':'申請接案',`<form id="apply" class="stack" data-id="${id}"><h3>${esc(p.title)}</h3>
+ modal(p.kind==='collab'?'申請合作':'申請接案',`<form id="apply" class="stack" data-id="${id}">${dealNote}<h3>${esc(p.title)}</h3>
  ${area('message','自我介紹與提案','','required maxlength="1500" placeholder="說明相關經驗、創作方式與可配合的時間。"')}
  ${inp('quote','報價 NT$（0 為另議）',0,num)}<small>只有案件雙方可以看到提案、報價與後續私訊。對方會看到你的暱稱。</small>${submit('送出申請')}</form>`);
 }
@@ -306,7 +358,11 @@ async function render(keep=false){
  if(!keep){chromeUI();window.scrollTo(0,0);main.innerHTML='<p class="loading">載入中…</p>'}
  let html='';
  try{
-  if(!user&&['mine','profile','inbox'].includes(route))html=requirePage();
+  if(!user&&route==='wall'){
+   html=hero('匿名作品牆','作品與留言僅限會員瀏覽。登入後，看看大家的創作，也分享你的靈感。','登入看作品','login','Member Gallery')
+     +'<div class="row" style="justify-content:center;margin:26px 0;flex-wrap:wrap"><span class="sub">第一次來到這裡？</span>'+btn('register','建立帳號','','textbtn')+'</div><p style="text-align:center" class="fine">'+rules()+'</p>';
+  }
+  else if(!user&&['mine','profile','inbox'].includes(route))html=requirePage();
   else if(route==='wall')html=await gallery();
   else if(route==='collab'||route==='commission')html=await listings(route);
   else if(route==='quote')html=estimator();
@@ -331,6 +387,12 @@ function confirmation(prompt,action){
 async function click(key){
  const [action,id,opt]=key.split(':');
  switch(action){
+  case 'report':return ticketForm(id);
+  case 'appeal':return ticketForm(id,true);
+  case 'request':return ticketForm();
+  case 'tickets':return cases(false);
+  case 'review':return cases(true);
+  case 'handle':return handleCase(id,opt);
   case 'nav':document.body.classList.add('navopen');break;
   case 'nav-close':case 'close':close();break;
   case 'refresh':return render();
@@ -339,7 +401,7 @@ async function click(key){
   case 'toggle-auth':return login(!!$('#login'),afterLogin);
   case 'logout':
    if(cloud){window.open(root.dataset.logout,'_top');return}
-   await api('logout','POST');user=null;todos=[];go('wall');toast('已登出');break;
+   await api('logout','POST');clearAccount();sessions?.postMessage('logout');go('wall');toast('已登出');break;
   case 'profile':case 'inbox':case 'collab':return go(action);
   case 'rates':return auth(()=>go('profile'));
   case 'filter':
@@ -382,9 +444,14 @@ async function click(key){
 async function save(form){
  const fd=new FormData(form),data=Object.fromEntries(fd),id=form.dataset.id;
  switch(form.id){
+  case 'ticket':
+   if(id)data.post_id=Number(id);
+   await api('tickets','POST',data);await cases(false);toast('已送出，請在我的申請查看進度。');break;
+  case 'decision':
+   await api('review/'+id,'POST',data);await cases(true);await render(true);toast('已記錄審核結果');break;
   case 'search':Object.assign(f,data,{offset:0});return render(true);
   case 'login':case 'register':{
-   user=await api(form.id,'POST',data);close();chromeUI();const cb=afterLogin;afterLogin=null;
+   user=await api(form.id,'POST',data);sessions?.postMessage('login');close();chromeUI();const cb=afterLogin;afterLogin=null;
    await render(true);await syncInbox();toast('歡迎，'+user.name);
    if(cb)await cb();break
   }
