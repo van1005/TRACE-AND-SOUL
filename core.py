@@ -1,0 +1,251 @@
+"""Shared SQLite connections, password verification, sessions and creator profiles."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import sqlite3
+import time
+from collections import deque
+from pathlib import Path
+from threading import Lock
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, StrictInt
+
+router = APIRouter(prefix="/api")
+COOKIE = "trace_session"
+SESSION_SECONDS = 14 * 24 * 60 * 60
+DEFAULT_RATES = [1200, 2500, 4000, 5000, 6500]
+
+
+def connect() -> sqlite3.Connection:
+    data = Path(os.getenv("TRACE_DATA") or Path(__file__).resolve().parent / "data")
+    data.mkdir(mode=0o700, parents=True, exist_ok=True)
+    db = sqlite3.connect(data / "trace.sqlite3", timeout=15, check_same_thread=False)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys = ON")
+    return db
+
+
+def setup(db: sqlite3.Connection):
+    db.execute("PRAGMA journal_mode=WAL")
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY,
+            email TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            name TEXT NOT NULL,
+            skills TEXT NOT NULL DEFAULT '',
+            bio TEXT NOT NULL DEFAULT '',
+            discoverable INTEGER NOT NULL DEFAULT 0 CHECK(discoverable IN (0, 1)),
+            rates TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        );
+        CREATE TABLE IF NOT EXISTS sessions (
+            token_hash TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            expires INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires);
+    """)
+
+
+def get_db(request: Request):
+    """Use one transaction per request; the writer reserves its lock before reading."""
+    db = connect()
+    try:
+        if request.method in {"GET", "HEAD", "OPTIONS"}:
+            db.execute("BEGIN")
+        else:
+            db.execute("BEGIN IMMEDIATE")
+        yield db
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _session_key(request: Request) -> str:
+    raw = request.cookies.get(COOKIE, "")
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def current_user(request: Request, db=Depends(get_db)):
+    if COOKIE not in request.cookies:
+        return None
+    return db.execute("""
+        SELECT u.id, u.name, u.email, u.skills, u.bio, u.discoverable, u.rates
+        FROM users u JOIN sessions s ON u.id=s.user_id
+        WHERE s.token_hash=? AND s.expires>?
+    """, (_session_key(request), int(time.time()))).fetchone()
+
+
+def require_user(user=Depends(current_user)):
+    if user is None:
+        raise HTTPException(401, "請先登入會員。")
+    return user
+
+
+def _profile(row: sqlite3.Row):
+    return {
+        "id": row["id"], "email": row["email"], "name": row["name"],
+        "skills": row["skills"], "bio": row["bio"],
+        "discoverable": bool(row["discoverable"]), "rates": json.loads(row["rates"]),
+    }
+
+
+def _start_session(db, request, response, uid):
+    token = secrets.token_urlsafe(32)
+    now = int(time.time())
+    db.execute("DELETE FROM sessions WHERE expires<=? OR token_hash=?",
+               (now, _session_key(request)))
+    db.execute("INSERT INTO sessions(token_hash,user_id,expires) VALUES (?,?,?)",
+               (hashlib.sha256(token.encode()).hexdigest(), uid, now + SESSION_SECONDS))
+    response.set_cookie(
+        COOKIE, token, httponly=True, samesite="lax", max_age=SESSION_SECONDS,
+        secure=os.getenv("TRACE_HTTPS") == "1", path="/",
+    )
+
+
+def _hash(password: str, salt: bytes) -> str:
+    digest = hashlib.scrypt(password.encode(), salt=salt, n=32768, r=8, p=3,
+                            maxmem=64 * 1024**2, dklen=32)
+    return f"scrypt-v1${salt.hex()}${digest.hex()}"
+
+
+# Sliding window per client address. Runs inside the single application process.
+_history: dict[tuple[str, str], deque[float]] = {}
+_history_lock = Lock()
+
+
+def _throttle(request: Request, action: str, record: bool = False):
+    key = (action, request.client.host if request.client else "local")
+    now = time.monotonic()
+    limit = 15 if action == "login" else 30
+    with _history_lock:
+        if len(_history) >= 4096:
+            for other in list(_history):
+                if not _history[other] or _history[other][-1] <= now - 600:
+                    del _history[other]
+            if len(_history) >= 4096 and key not in _history:
+                raise HTTPException(429, "目前請求過多，請稍後再試。")
+        attempts = _history.setdefault(key, deque())
+        while attempts and attempts[0] <= now - 600:
+            attempts.popleft()
+        if len(attempts) >= limit:
+            raise HTTPException(429, "嘗試次數過多，請於 10 分鐘後再試。")
+        if record:
+            attempts.append(now)
+
+
+class Credentials(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    email: str
+    password: str
+
+
+class Register(Credentials):
+    name: str
+    skills: str = ""
+    bio: str = ""
+    discoverable: bool = False
+
+
+class ProfileChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str | None = None
+    skills: str | None = None
+    bio: str | None = None
+    discoverable: bool | None = None
+    rates: list[StrictInt] | None = None
+
+
+def _fields(name, skills, bio):
+    name, skills, bio = name.strip(), skills.strip(), bio.strip()
+    if not 1 <= len(name) <= 40 or any(ord(c) < 32 for c in name):
+        raise HTTPException(422, "請輸入 1 至 40 字的暱稱。")
+    if len(skills) > 200 or len(bio) > 600:
+        raise HTTPException(422, "專長最多 200 字，簡介最多 600 字。")
+    return name, skills, bio
+
+
+@router.get("/me")
+def me(user=Depends(current_user)):
+    return _profile(user) if user else None
+
+
+@router.post("/register")
+def register(data: Register, request: Request, response: Response, db=Depends(get_db)):
+    email = data.email.strip().casefold()
+    if len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+", email):
+        raise HTTPException(422, "請輸入完整的電子信箱。")
+    if not 8 <= len(data.password) <= 128 or not data.password.strip():
+        raise HTTPException(422, "密碼需為 8 至 128 字，不能只有空白。")
+    name, skills, bio = _fields(data.name, data.skills, data.bio)
+    _throttle(request, "register", record=True)
+    hashed = _hash(data.password, secrets.token_bytes(16))
+    try:
+        uid = db.execute("""
+            INSERT INTO users(email,password_hash,name,skills,bio,discoverable,rates)
+            VALUES (?,?,?,?,?,?,?)
+        """, (email, hashed, name, skills, bio, int(data.discoverable),
+              json.dumps(DEFAULT_RATES))).lastrowid
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "此信箱已註冊，請直接登入。") from None
+    _start_session(db, request, response, uid)
+    return _profile(db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone())
+
+
+@router.post("/login")
+def login(data: Credentials, request: Request, response: Response, db=Depends(get_db)):
+    _throttle(request, "login")
+    email = data.email.strip().casefold()
+    row = db.execute("SELECT * FROM users WHERE email=?", (email[:255],)).fetchone()
+    # Cost is equivalent for a missing account and an incorrect password.
+    salt = bytes.fromhex(row["password_hash"].split("$")[1]) if row else bytes(16)
+    candidate = _hash(data.password[:129], salt)
+    if not row or not hmac.compare_digest(row["password_hash"], candidate):
+        _throttle(request, "login", record=True)
+        raise HTTPException(401, "信箱或密碼不正確。")
+    _start_session(db, request, response, row["id"])
+    return _profile(row)
+
+
+@router.post("/logout")
+def logout(request: Request, response: Response, db=Depends(get_db)):
+    db.execute("DELETE FROM sessions WHERE token_hash=?", (_session_key(request),))
+    response.delete_cookie(COOKIE, path="/", httponly=True,
+                           secure=os.getenv("TRACE_HTTPS") == "1", samesite="lax")
+    return {"ok": True}
+
+
+@router.patch("/me")
+def update_me(data: ProfileChange, user=Depends(require_user), db=Depends(get_db)):
+    change = data.model_dump(exclude_none=True)
+    name, skills, bio = _fields(*(change.get(k, user[k]) for k in ("name", "skills", "bio")))
+    rates = change.get("rates", json.loads(user["rates"]))
+    if len(rates) != 5 or any(not 100 <= r <= 10_000_000 for r in rates):
+        raise HTTPException(422, "請填寫 5 個基礎價格，各項需為 100 至 10,000,000 的整數。")
+    db.execute("UPDATE users SET name=?, skills=?, bio=?, discoverable=?, rates=? WHERE id=?",
+               (name, skills, bio, int(change.get("discoverable", user["discoverable"])),
+                json.dumps(rates), user["id"]))
+    return _profile(db.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone())
+
+
+@router.get("/creators")
+def creators(q: str = Query("", max_length=200), limit: int = Query(60, ge=1, le=100),
+             offset: int = Query(0, ge=0, le=2**63 - 1), user=Depends(current_user), db=Depends(get_db)):
+    # Only explicitly public fields. instr() keeps '%' and '_' literal for searches.
+    rows = db.execute("""
+        SELECT id, name, skills, bio FROM users
+        WHERE discoverable=1 AND id!=?
+          AND instr(lower(name || ' ' || skills || ' ' || bio),lower(?))>0
+        ORDER BY id DESC LIMIT ? OFFSET ?
+    """, (user["id"] if user else 0, q.strip(), limit, offset))
+    return [dict(r) for r in rows]
