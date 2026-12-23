@@ -71,6 +71,10 @@ def setup(db: sqlite3.Connection):
             expires INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires);
+        CREATE TABLE IF NOT EXISTS password_resets (
+            member INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            digest TEXT NOT NULL, issued INTEGER NOT NULL, failures INTEGER NOT NULL
+        );
     """)
 
 
@@ -273,3 +277,90 @@ def creators(q: str = Query("", max_length=200), limit: int = Query(60, ge=1, le
         ORDER BY id DESC LIMIT ? OFFSET ?
     """, (user["id"] if user else 0, q.strip(), limit, offset))
     return [dict(r) for r in rows]
+
+# Password recovery for existing local and Postgres accounts.
+from fastapi import BackgroundTasks
+from http.client import HTTPSConnection
+import logging
+
+
+class RecoveryAddress(BaseModel):
+    email: str
+
+
+class RecoveryChange(RecoveryAddress):
+    code: str
+    password: str
+
+
+def _mail_settings():
+    key = os.getenv("BREVO_API_KEY", "").strip()
+    sender = os.getenv("TRACE_MAIL_FROM", "").strip()
+    if not key or not re.fullmatch(r"[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+", sender):
+        raise HTTPException(503, "重設密碼寄信服務尚未設定，請聯絡網站管理員。")
+    return key, sender
+
+
+def _reset_digest(key, uid, code):
+    return hmac.digest(key.encode(), f"reset:{uid}:{code}".encode(), "sha256").hex()
+
+
+def _deliver_code(key, sender, email, code):
+    payload = {"sender": {"email": sender, "name": "TRACE & SOUL"},
+               "to": [{"email": email}], "subject": "TRACE & SOUL｜重設密碼驗證碼",
+               "textContent": f"你的重設密碼驗證碼為 {code}，10 分鐘內有效。請勿轉交他人。若非本人申請，請忽略此信。"}
+    conn = HTTPSConnection("api.brevo.com", timeout=12)
+    try:
+        conn.request("POST", "/v3/smtp/email", json.dumps(payload).encode(),
+                     {"api-key": key, "Content-Type": "application/json", "Accept": "application/json"})
+        res = conn.getresponse()
+        if not 200 <= res.status < 300:
+            logging.warning("Password email rejected by Brevo (HTTP %s)", res.status)
+    except Exception:
+        logging.warning("Password email delivery unavailable")
+    finally:
+        conn.close()
+
+
+@router.post("/forgot-password")
+def request_code(data: RecoveryAddress, request: Request, tasks: BackgroundTasks, db=Depends(get_db)):
+    key, sender = _mail_settings()
+    _throttle(request, "forgot", True)
+    email = data.email.strip().casefold()
+    if len(email) > 254 or not re.fullmatch(r"[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+", email):
+        raise HTTPException(422, "請輸入有效的電子信箱。")
+    now = int(time.time())
+    db.execute("DELETE FROM password_resets WHERE issued<=?", (now-600,))
+    row = db.execute("SELECT id,email FROM users WHERE email=?", (email,)).fetchone()
+    if row:
+        uid = row["id"]
+        old = db.execute("SELECT issued FROM password_resets WHERE member=?", (uid,)).fetchone()
+        if not old or old["issued"] <= now-60:
+            code = f"{secrets.randbelow(10**10):010d}"
+            db.execute("DELETE FROM password_resets WHERE member=?", (uid,))
+            db.execute("INSERT INTO password_resets(member,digest,issued,failures) VALUES (?,?,?,0)",
+                       (uid, _reset_digest(key, uid, code), now))
+            tasks.add_task(_deliver_code, key, sender, row["email"], code)
+    return {"ok": True}
+
+
+@router.post("/reset-password")
+def change_password(data: RecoveryChange, request: Request, response: Response, db=Depends(get_db)):
+    key, _ = _mail_settings()
+    _throttle(request, "reset", True)
+    if not 8 <= len(data.password) <= 128 or not data.password.strip():
+        raise HTTPException(422, "密碼需為 8 至 128 字，不能只有空白。")
+    row = db.execute("""SELECT r.member,r.digest FROM password_resets r
+                       JOIN users u ON r.member=u.id WHERE u.email=? AND r.issued>? AND r.failures<5""",
+                     (data.email.strip().casefold(), int(time.time())-600)).fetchone()
+    if not row or not hmac.compare_digest(row["digest"], _reset_digest(key, row["member"], data.code.strip())):
+        if row:
+            db.execute("UPDATE password_resets SET failures=failures+1 WHERE member=?", (row["member"],))
+        # Return normally so the transaction retains the failed attempt.
+        response.status_code = 400
+        return {"detail": "驗證碼錯誤或已失效，請確認信箱與最新驗證碼，或重新申請。"}
+    uid = row["member"]
+    db.execute("UPDATE users SET password_hash=? WHERE id=?", (_hash(data.password, secrets.token_bytes(16)), uid))
+    db.execute("DELETE FROM password_resets WHERE member=?", (uid,))
+    db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+    return {"ok": True}
